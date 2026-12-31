@@ -8,7 +8,7 @@ hilang dicatat ke ~/.heimdall/jejak.jsonl dan dikabarkan ke Telegram.
 Kalau Loki ada, Heimdall memakai sambungan Telegram-nya dan mengecek apakah
 perubahan terjadi berdekatan dengan kedatangan penyusup di port jebakan.
 
-Heimdall hanya membaca. File yang dijaga tidak pernah diubah atau dipulihkan.
+Heimdall hanya membaca, kecuali kamu menyuruhnya memulihkan file dari backup.
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import stat
@@ -32,7 +33,10 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-VERSION = "1.0.1"
+import umpan as U
+from cadangan import Cadangan, GagalPulih
+
+VERSION = "2.1.0"
 
 JEDA = 5                            # detik antar pemeriksaan
 JEDA_YAKIN = 0.5                    # tunggu editor selesai menyimpan
@@ -47,6 +51,8 @@ JENDELA_LOKI = 15                   # menit
 NAMA_TINGKAT = ["rendah", "sedang", "tinggi", "gawat"]
 ABAIKAN = [".git", "__pycache__", ".venv", "node_modules", "known_hosts*",
            "*.swp", "*.swx", "*~", "4913"]
+
+UMPAN = set()                       # file umpan: tidak pernah dibaca Heimdall
 
 RUMAH = Path.home()
 SINI = Path(__file__).resolve().parent
@@ -101,6 +107,25 @@ def pendek(jalur):
 
 def di_bawah(jalur, akar):
     return jalur == akar or jalur.startswith(akar.rstrip("/") + "/")
+
+
+def tanya(pesan, bawaan):
+    """True / False, atau None kalau tidak ada orang yang bisa ditanya."""
+    if not sys.stdin.isatty():
+        return None
+    try:
+        jawab = input(f"{pesan} [{'Y/t' if bawaan else 'y/T'}] ").strip().lower()
+    except EOFError:
+        return None
+    return jawab in ("y", "ya", "yes") if jawab else bawaan
+
+
+def ukuran(n):
+    for satuan in ("B", "KB", "MB"):
+        if n < 1024:
+            return f"{n:.0f} {satuan}"
+        n /= 1024
+    return f"{n:.1f} GB"
 
 
 def tingkat_jalur(jalur):
@@ -158,6 +183,8 @@ def isi_file(jalur, st):
     """Sidik jari isi, plus sidik tiap baris untuk file teks kecil. Isinya
     sendiri tidak disimpan, supaya pedoman tidak menjadi salinan rahasiamu."""
     longgar = f"{st.st_size}:{st.st_mtime_ns}"
+    if jalur in UMPAN:
+        return {"hash": "umpan:" + longgar}         # membacanya akan memicu alarm sendiri
     if st.st_size > BATAS_HASH:
         return {"hash": "besar:" + longgar}
     try:
@@ -291,7 +318,8 @@ def banding(lama, baru):
 # ---------------------------------------------------------------------------
 def tamu_loki(folder_loki: Path, sejak: datetime):
     """{ip: jenis kejadian terberat} dari jejak Loki setelah waktu itu."""
-    berat = {"login": 1, "perintah": 1, "scan": 2, "umpan": 3}
+    berat = {"login": 1, "perintah": 1, "scan": 2, "serangan": 2, "unduh": 2,
+             "masuk": 3, "umpan": 3}
     tamu = {}
     try:
         with open(folder_loki / "jejak.jsonl", "rb") as f:
@@ -342,8 +370,8 @@ def telegram(folder_loki: Path, pesan):
 class Pengabar:
     """Menggabungkan perubahan yang berdekatan jadi satu pesan. Yang gagal
     terkirim disimpan dan dicoba lagi."""
-    def __init__(self, folder_loki):
-        self.folder_loki = folder_loki
+    def __init__(self, folder_loki, folder=None):
+        self.folder_loki, self.folder = folder_loki, folder
         self.antre, self.boleh = [], 0.0
 
     def dorong(self, paksa=False):
@@ -352,6 +380,8 @@ class Pengabar:
         n = len(self.antre)
         urut = sorted(self.antre, key=lambda e: -e["tingkat"])
         judul = "Heimdall: PERUBAHAN GAWAT" if urut[0]["tingkat"] == 3 else "Heimdall: ada perubahan"
+        if any(e["jenis"] == "umpan" for e in self.antre):
+            judul = "Heimdall: FILE UMPAN TERSENTUH"
         baris = [f"[{e['jenis']}] {pendek(e['jalur']) if e['jalur'] else ''}\n    {e['pesan']}"
                  for e in urut[:12]]
         if n > 12:
@@ -363,7 +393,7 @@ class Pengabar:
             baris.append("\nLoki mencatat tamu di waktu berdekatan:\n" + "\n".join(
                 f"  {teks(ip)} ({j})" for ip, j in list(tamu.items())[:5]))
         baris.append(f"\nWaktu: {self.antre[-1]['waktu'][:19].replace('T', ' ')}\n"
-                     "Usut: heimdall periksa --rinci")
+                     "Usut: heimdall periksa --rinci" + self.saran_pulih())
         self.boleh = time.monotonic() + JEDA_PESAN
         try:
             telegram(self.folder_loki, f"{judul}\n\n" + "\n".join(baris))
@@ -374,15 +404,43 @@ class Pengabar:
             return
         self.antre.clear()
 
+    def saran_pulih(self):
+        rusak = {e["jalur"] for e in self.antre if e["jenis"] in ("ubah", "hilang")}
+        if not rusak or not self.folder:
+            return ""
+        try:
+            ada = sum(p in Cadangan(self.folder).file for p in rusak)
+        except GagalPulih:
+            return "\nDaftar backup rusak."
+        return (f"\nPulihkan ({ada} dari {len(rusak)} punya backup): heimdall pulihkan" if ada
+                else "\nFile ini tidak punya backup, jadi isinya tidak bisa dipulihkan.")
+
 
 # ---------------------------------------------------------------------------
 # Jaga
 # ---------------------------------------------------------------------------
+def tulis_jejak(folder, ev):
+    log = Path(folder) / "jejak.jsonl"
+    try:
+        if log.exists() and log.stat().st_size > BATAS_LOG:
+            log.replace(log.with_suffix(".jsonl.1"))
+        with open(log, "a", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+            f.write(json.dumps(ev) + "\n")
+    except OSError as e:
+        print(f"heimdall: gagal menulis jejak: {e}", file=sys.stderr)
+
+
+def muat_umpan(folder):
+    UMPAN.clear()
+    UMPAN.update(U.muat(folder))
+
+
 class Heimdall:
     def __init__(self, folder, folder_loki, col=None, diam=False):
         self.folder, self.folder_loki = Path(folder), Path(folder_loki)
         self.col, self.diam = col or C(False), diam
-        self.pengabar = Pengabar(self.folder_loki)
+        self.pengabar = Pengabar(self.folder_loki, self.folder)
+        self.pengintai = U.Pengintai(self.folder)
         self.tembolok, self.tersimpan = {}, None
         self.jalur, self.abaikan = muat_pantauan(self.folder)
         self.pedoman = muat_pedoman(self.folder)
@@ -401,14 +459,7 @@ class Heimdall:
         now = datetime.now().astimezone()
         ev = {"waktu": now.isoformat(timespec="seconds"), "jenis": jenis, "jalur": jalur,
               "tingkat": tingkat, "pesan": pesan, **lain}
-        log = self.folder / "jejak.jsonl"
-        try:
-            if log.exists() and log.stat().st_size > BATAS_LOG:
-                log.replace(log.with_suffix(".jsonl.1"))
-            with open(log, "a", opener=lambda p, f: os.open(p, f, 0o600)) as f:
-                f.write(json.dumps(ev) + "\n")
-        except OSError as e:
-            print(f"heimdall: gagal menulis jejak: {e}", file=sys.stderr)
+        tulis_jejak(self.folder, ev)
         if kabari:
             self.pengabar.antre.append(ev)
         if not self.diam:
@@ -471,8 +522,31 @@ class Heimdall:
                 if any(di_bawah(p, a) and not terabaikan(p, a, self.abaikan)
                        for a in self.jalur)}
 
+    def cek_umpan(self):
+        """Kabarkan file umpan yang dibuka, diubah, atau hilang."""
+        muat_umpan(self.folder)
+        kabar = self.pengintai.baca()
+        kabar += self.pengintai.segarkan()
+        if not kabar:
+            return
+        tamu = tamu_loki(self.folder_loki, datetime.now().astimezone()
+                         - timedelta(minutes=JENDELA_LOKI))
+        for p, pesan in kabar:
+            self.catat("umpan", p, 3, pesan, **({"tamu": tamu} if tamu else {}))
+
+    def tunggu(self, detik):
+        """Tidur sampai putaran berikutnya, tapi bangun seketika kalau umpan disentuh."""
+        fd, habis = self.pengintai.fd, time.monotonic() + detik
+        while (sisa := habis - time.monotonic()) > 0:
+            if fd < 0:
+                time.sleep(sisa)
+            elif select.select([fd], [], [], sisa)[0]:
+                self.cek_umpan()
+                self.pengabar.dorong()
+
     def putaran(self, jeda_yakin=JEDA_YAKIN):
         """Satu kali pemeriksaan. Mengembalikan jumlah perubahan."""
+        self.cek_umpan()
         self.muat_ulang()
         kini = potret(self.jalur, self.abaikan, self.tembolok)
         lama = self.terjaga(self.terakhir)
@@ -523,7 +597,7 @@ def siapkan(folder: Path, col):
 
 
 def jaga(args, col):
-    with open(args.folder / "jaga.lock", "w") as kunci:
+    with open(args.folder / "jaga.lock", "a+") as kunci:
         for _ in range(5):
             # Dashboard Loki memegang kunci ini sekejap tiap kali mengecek status.
             try:
@@ -533,10 +607,15 @@ def jaga(args, col):
                 time.sleep(0.2)
         else:
             raise Galat("Heimdall sudah berjaga di tempat lain. Cek: heimdall latar status")
+        kunci.seek(0)                   # nomor proses, supaya `heimdall berhenti` bisa menemukannya
+        kunci.truncate()
+        kunci.write(str(os.getpid()))
+        kunci.flush()
         h = Heimdall(args.folder, args.folder_loki, col, args.senyap)
 
         def berhenti(*_): raise KeyboardInterrupt
         signal.signal(signal.SIGTERM, berhenti)
+        ingatkan_backup(args, col)
         ada_tele = (args.folder_loki / "telegram.json").exists()
         print(f"Heimdall menjaga {len(h.pedoman)} file dan folder, dicek tiap {args.jeda:g} detik.\n"
               f"Telegram: {'lewat bot Loki' if ada_tele else 'belum tersambung (loki notif)'}. "
@@ -547,11 +626,224 @@ def jaga(args, col):
                     h.putaran()
                 except (Galat, OSError) as e:
                     print(f"heimdall: {e}", file=sys.stderr)
-                time.sleep(args.jeda)
+                h.tunggu(args.jeda)
         except KeyboardInterrupt:
+            h.cek_umpan()
             h.pengabar.dorong(paksa=True)
             print("\nHeimdall berhenti berjaga.")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Backup dan pemulihan
+# ---------------------------------------------------------------------------
+def buat_backup(folder, cad, perlu, col):
+    gagal = []
+    for p, sidik in perlu:
+        sebab = cad.ambil(p, sidik)
+        if sebab:
+            gagal.append((p, sebab))
+    cad.ditolak = None
+    cad.rapikan()
+    cad.simpan()
+    n = len(perlu) - len(gagal)
+    if n:
+        print(f"{col.green}{n} file dibackup.{col.reset} Tersimpan di {pendek(str(cad.objek.parent))} "
+              f"({ukuran(cad.ukuran())}).")
+    for p, sebab in gagal[:20]:
+        print(f"  {col.yellow}dilewati{col.reset}  {pendek(p)}  {col.gray}{teks(sebab)}{col.reset}")
+    if len(gagal) > 20:
+        print(f"  ... dan {len(gagal) - 20} file lain dilewati")
+    return n, len(gagal)
+
+
+def ingatkan_backup(args, col, akar=None):
+    """Sarankan backup. Ditanya sekali; kalau ditolak, setelah itu cukup diingatkan."""
+    try:
+        cad = Cadangan(args.folder)
+    except GagalPulih as e:         # jangan sampai menghalangi Heimdall berjaga
+        print(f"heimdall: {e}", file=sys.stderr)
+        return
+    perlu = cad.perlu({p: e for p, e in muat_pedoman(args.folder).items()
+                       if akar is None or any(di_bawah(p, a) for a in akar)})
+    if not perlu:
+        return
+    if cad.ditolak and akar is None:
+        print(f"{col.yellow}{len(perlu)} file belum punya backup{col.reset}, jadi tidak bisa "
+              "dipulihkan. Backup: heimdall backup\n")
+        return
+    besar = 0
+    for p, _ in perlu:
+        with contextlib.suppress(OSError):
+            besar += os.stat(p).st_size
+    print(f"\n{col.yellow}Saran Heimdall:{col.reset} {len(perlu)} file yang dijaga belum punya "
+          f"backup ({ukuran(besar)}).\nDengan backup, file yang dirusak atau dihapus bisa "
+          "kukembalikan seperti semula.")
+    jawab = tanya("Backup sekarang?", True)
+    if jawab:
+        buat_backup(args.folder, cad, perlu, col)
+    elif jawab is None:
+        print("Jalankan: heimdall backup")
+    else:
+        cad.ditolak = datetime.now().astimezone().isoformat(timespec="seconds")
+        cad.simpan()
+        print("Baik, tanpa backup. Tapi kalau file itu nanti rusak atau hilang, Heimdall tidak\n"
+              "akan bisa memulihkannya. Berubah pikiran: heimdall backup")
+    print()
+
+
+def pilih_jalur(objek):
+    return [os.path.abspath(os.path.expanduser(o)) for o in objek]
+
+
+def backup(args, col):
+    cad = Cadangan(args.folder)
+    pedoman = muat_pedoman(args.folder)
+    if args.objek == ["daftar"]:
+        for p, versi in sorted(cad.file.items()):
+            print(f"  {versi[-1]['waktu'][:16].replace('T', ' ')}  {len(versi)} versi  {pendek(p)}")
+        print(f"{len(cad.file)} file punya backup ({ukuran(cad.ukuran())}), "
+              f"{len(cad.perlu(pedoman))} file belum.")
+        return 0
+    pilih = pilih_jalur(args.objek)
+    for p in pilih:
+        if not any(di_bawah(q, p) for q in pedoman):
+            raise Galat(f"{pendek(p)} belum dijaga. Jaga dulu: heimdall tambah {pendek(p)}")
+    lingkup = {p: e for p, e in pedoman.items() if not pilih or any(di_bawah(p, a) for a in pilih)}
+    perlu = cad.perlu(lingkup)
+    tertutup = sum(e.get("hash", "").startswith(("tertutup:", "besar:")) for e in lingkup.values())
+    if not perlu:
+        print("Semua file yang bisa dibackup sudah punya backup terbaru.")
+    n, gagal = buat_backup(args.folder, cad, perlu, col) if perlu else (0, 0)
+    if tertutup:
+        print(f"{col.gray}{tertutup} file tidak bisa dibackup: hanya bisa dibaca root, "
+              f"atau terlalu besar.{col.reset}")
+    return 1 if gagal and not n else 0
+
+
+def pulihkan(args, col):
+    cad = Cadangan(args.folder)
+    jalur, abaikan = muat_pantauan(args.folder)
+    pedoman = muat_pedoman(args.folder)
+    pilih = pilih_jalur(args.objek)
+    ubah = [e for e in banding(pedoman, potret(jalur, abaikan))
+            if not pilih or any(di_bawah(e["jalur"], p) for p in pilih)]
+    for p in pilih:
+        if not any(di_bawah(q, p) for q in pedoman) and \
+                not any(di_bawah(e["jalur"], p) for e in ubah):
+            raise Galat(f"{pendek(p)} tidak dijaga Heimdall, jadi tidak ada yang bisa dipulihkan")
+    baru = [e for e in ubah if e["jenis"] == "baru"]
+    rusak = sorted((e for e in ubah if e["jenis"] != "baru"), key=lambda e: e["jalur"])
+    if not rusak:
+        print("Tidak ada yang perlu dipulihkan: tidak ada file yang berubah atau hilang.")
+    bisa, tanpa = [], []
+    for e in rusak:
+        aman = pedoman[e["jalur"]]
+        (tanpa if aman["jenis"] == "file" and not cad.punya(e["jalur"], aman["hash"])
+         else bisa).append(e)
+    kode = 0
+    if bisa:
+        print(f"{len(bisa)} bisa dikembalikan ke keadaan pedoman:\n")
+        cetak_ubah(bisa, col)
+        jawab = True if args.ya else tanya("\nPulihkan sekarang? Keadaan yang sekarang disimpan "
+                                           "dulu sebagai bukti.", False)
+        if jawab is None:
+            raise Galat("butuh persetujuan. Tambahkan --ya kalau yakin")
+        if not jawab:
+            print("Dibatalkan. Tidak ada file yang diubah.")
+            return 1
+        wadah = args.folder / "karantina" / f"{datetime.now():%Y%m%d-%H%M%S}"
+        n = 0
+        for e in bisa:
+            p = e["jalur"]
+            try:
+                cad.pulihkan(p, pedoman[p], wadah)
+            except GagalPulih as g:
+                kode = 1
+                print(f"  {col.red}gagal{col.reset}  {pendek(p)}: {teks(g)}")
+                if g.perintah:
+                    print(f"         {g.perintah}")
+                continue
+            n += 1
+            print(f"  {col.green}pulih{col.reset}  {pendek(p)}")
+            tulis_jejak(args.folder, {
+                "waktu": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "jenis": "pulih", "jalur": p, "tingkat": 1, "pesan": "dikembalikan dari backup"
+                if pedoman[p]["jenis"] == "file" else "dikembalikan seperti pedoman"})
+        print(f"\n{n} dari {len(bisa)} dipulihkan."
+              + (f" Versi sebelumnya ada di {pendek(str(wadah))}" if wadah.exists() else ""))
+    if tanpa:
+        kode = 1
+        print(f"\n{col.red}Maaf, Heimdall tidak bisa memulihkan {len(tanpa)} file ini karena "
+              f"kamu tidak punya backup-nya:{col.reset}")
+        for e in tanpa[:20]:
+            print(f"  {pendek(e['jalur'])}  {col.gray}{e['pesan']}{col.reset}")
+        if len(tanpa) > 20:
+            print(f"  ... dan {len(tanpa) - 20} lainnya")
+        if cad.ditolak:
+            print(f"{col.gray}Backup pernah kusarankan, dan kamu menolaknya pada "
+                  f"{teks(cad.ditolak[:10])}.{col.reset}")
+        print("Supaya tidak terulang: heimdall backup")
+    if baru:
+        print(f"\n{len(baru)} file baru tidak kuhapus. Periksa sendiri: heimdall periksa --rinci")
+    return kode
+
+
+# ---------------------------------------------------------------------------
+# File umpan
+# ---------------------------------------------------------------------------
+def umpan(args, col):
+    aksi, objek = (args.objek[0] if args.objek else "daftar"), args.objek[1:]
+    ada = U.muat(args.folder)
+    if aksi == "daftar" and not objek:
+        for p in sorted(ada):
+            print(f"  {col.green + 'terpasang' if os.path.exists(p) else col.red + 'hilang   '}"
+                  f"{col.reset}  {pendek(p)}")
+        print(f"{len(ada)} file umpan. " + ("Jangan dibuka sendiri: Heimdall akan mengabarimu."
+              if ada else "Pasang: heimdall umpan pasang"))
+        return 0
+    if aksi not in ("pasang", "hapus"):
+        raise Galat("pakai: heimdall umpan pasang [jalur...] | hapus [jalur...] | daftar")
+    jalur, _ = muat_pantauan(args.folder)
+    pedoman, gagal = muat_pedoman(args.folder), 0
+    if aksi == "pasang":
+        for p in pilih_jalur(objek) or [str(RUMAH / n) for n in U.BAWAAN]:
+            if os.path.lexists(p):
+                sudah = p in ada
+                gagal += not sudah
+                print(f"  {'sudah terpasang' if sudah else 'dilewati, sudah ada file asli'}  {pendek(p)}")
+                continue
+            ada[p] = U.buat(p)
+            print(f"  {col.green}terpasang{col.reset}  {pendek(p)}")
+    else:
+        for p in pilih_jalur(objek) or list(ada):
+            if p not in ada:
+                gagal += 1
+                print(f"  bukan file umpan  {pendek(p)}")
+                continue
+            del ada[p]
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(p)
+            print(f"  dihapus  {pendek(p)}")
+    # File ini buatan Heimdall sendiri, jadi langsung masuk pedoman kalau foldernya dijaga.
+    lama = set(UMPAN)
+    U.simpan(args.folder, args.folder_loki, ada)
+    muat_umpan(args.folder)
+    ubah = False
+    for p in lama ^ UMPAN | {str(Path(p).parent) for p in lama ^ UMPAN}:
+        if any(di_bawah(p, a) for a in jalur) and (e := periksa_satu(p, {})) != pedoman.get(p):
+            ubah = True
+            pedoman.pop(p, None)
+            if e:
+                pedoman[p] = e
+    if ubah:
+        simpan(args.folder / "pedoman.json", pedoman)
+    if aksi == "pasang" and ada:
+        print("\nIsinya password palsu yang unik per file. Kalau dibuka, Heimdall mengabarimu.\n"
+              "Kalau passwordnya dipakai di Loki, Loki tahu file mana yang dicuri.\n"
+              f"{col.gray}Program backup, antivirus, atau 'grep -r' milikmu juga bisa memicunya."
+              f"{col.reset}")
+    return 1 if gagal else 0
 
 
 # ---------------------------------------------------------------------------
@@ -559,6 +851,8 @@ def jaga(args, col):
 # ---------------------------------------------------------------------------
 def baris_baru(jalur, lama):
     """Baris yang tidak ada di pedoman, atau None kalau tidak bisa dibandingkan."""
+    if jalur in UMPAN:
+        return None
     try:
         st = os.stat(jalur)
         if not stat.S_ISREG(st.st_mode) or st.st_size > BATAS_RINCI:
@@ -600,6 +894,7 @@ def periksa(args, col):
         print(f"{len(ubah)} perubahan sejak pedoman:\n")
         cetak_ubah(ubah, col, pedoman if args.rinci else None)
         print("\nKalau semua ini perbuatanmu: heimdall terima"
+              "\nKalau bukan, kembalikan   : heimdall pulihkan"
               + ("" if args.rinci else "\nLihat baris yang ditambahkan: heimdall periksa --rinci"))
     return 1 if ubah else 0
 
@@ -616,10 +911,10 @@ def terima(args, col):
         return 0
     cetak_ubah(ubah, col, pedoman)
     if not args.ya:
-        if not sys.stdin.isatty():
+        jawab = tanya(f"\nTerima {len(ubah)} perubahan ini sebagai pedoman baru?", False)
+        if jawab is None:
             raise Galat("butuh persetujuan. Tambahkan --ya kalau yakin")
-        if input(f"\nTerima {len(ubah)} perubahan ini sebagai pedoman baru? [y/T] ").strip().lower() \
-                not in ("y", "ya"):
+        if not jawab:
             print("Dibatalkan. Pedoman tidak berubah.")
             return 1
     for e in ubah:
@@ -629,6 +924,14 @@ def terima(args, col):
             pedoman.pop(e["jalur"], None)
     simpan(args.folder / "pedoman.json", pedoman)
     print(f"{len(ubah)} perubahan diterima.")
+    # File yang sudah dibackup diperbarui otomatis; sisanya hanya disarankan.
+    cad = Cadangan(args.folder)
+    perlu = cad.perlu({e["jalur"]: pedoman[e["jalur"]] for e in ubah if e["jalur"] in pedoman})
+    lama = [x for x in perlu if x[0] in cad.file]
+    if lama:
+        buat_backup(args.folder, cad, lama, col)
+    if len(perlu) > len(lama):
+        print(f"{len(perlu) - len(lama)} file belum punya backup. Backup: heimdall backup")
     return 0
 
 
@@ -675,6 +978,9 @@ def atur(args, col):
     # Pedoman dulu, supaya Heimdall yang sedang berjaga tidak salah alarm.
     simpan(args.folder / "pedoman.json", pedoman)
     simpan(args.folder / "pantauan.json", {"jalur": jalur, "abaikan": abaikan})
+    if args.aksi == "tambah":
+        ingatkan_backup(args, col, [os.path.realpath(p) if os.path.isdir(p) else p
+                                    for p in pilih_jalur(args.objek)])
     return 0
 
 
@@ -747,32 +1053,112 @@ def isi_unit(args):
             "[Install]\nWantedBy=default.target\n")
 
 
+def ctl(*a):
+    return subprocess.run(["systemctl", "--user", *a], capture_output=True, text=True)
+
+
+def penjaga_aktif(folder):
+    """Nomor proses Heimdall yang sedang berjaga, 0 kalau tidak dikenal, None kalau mati."""
+    try:
+        with open(folder / "jaga.lock") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return None
+            except BlockingIOError:
+                isi = f.read().strip()
+                return int(isi) if isi.isdigit() else 0
+    except OSError:
+        return None
+
+
+def berhenti(args, col):
+    """Matikan Heimdall, di latar maupun di terminal lain, sampai `heimdall mulai`."""
+    if args.objek:
+        raise Galat("pakai: heimdall berhenti")
+    if penjaga_aktif(args.folder) is None:
+        print("Heimdall memang sedang tidak berjaga. Nyalakan: heimdall mulai")
+        return 0
+    if not args.ya and tanya("Selama berhenti, perubahan file dan umpan tidak langsung dikabarkan.\n"
+                             "Matikan Heimdall?", True) is False:
+        print("Dibatalkan. Heimdall tetap berjaga.")
+        return 1
+    if shutil.which("systemctl") and milik_layanan(penjaga_aktif(args.folder)):
+        r = latar_ubah(args, ["disable", "--now", UNIT])
+        if r.returncode:
+            raise Galat(f"gagal menghentikan layanan: {r.stderr.strip()}")
+    elif pid := penjaga_aktif(args.folder):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGTERM)
+    for _ in range(50):
+        if penjaga_aktif(args.folder) is None:
+            break
+        time.sleep(0.1)
+    else:
+        raise Galat("Heimdall belum mau berhenti. Cek: heimdall latar status")
+    ev = {"waktu": datetime.now().astimezone().isoformat(timespec="seconds"), "jenis": "berhenti",
+          "jalur": "", "tingkat": 2, "pesan": "Heimdall dihentikan"}
+    tulis_jejak(args.folder, ev)
+    # Penyusup juga bisa menjalankan perintah ini, jadi pemiliknya selalu dikabari.
+    with contextlib.suppress(GalatTelegram):
+        telegram(args.folder_loki, "Heimdall: DIHENTIKAN\n\nPenjagaan file dimatikan lewat "
+                 f"'heimdall berhenti'.\nWaktu: {ev['waktu'][:19].replace('T', ' ')}\n"
+                 "Kalau bukan kamu, periksa komputermu.")
+    print(f"{col.yellow}Heimdall berhenti berjaga.{col.reset} Ia tidak akan menyala sendiri.\n"
+          "Nyalakan lagi: heimdall mulai")
+    return 0
+
+
+def milik_layanan(pid):
+    return bool(pid) and ctl("show", UNIT, "-p", "MainPID", "--value").stdout.strip() == str(pid)
+
+
+def mulai(args, col):
+    """Nyalakan lagi. Kalau belum pernah dipasang di latar, pasang sekalian."""
+    if args.objek:
+        raise Galat("pakai: heimdall mulai")
+    if penjaga_aktif(args.folder) is not None:
+        print("Heimdall sudah berjaga. Hentikan: heimdall berhenti")
+        return 0
+    args.objek = ["mulai"] if letak_unit()[0].exists() else ["pasang"]
+    return latar(args, col)
+
+
+def letak_unit():
+    dasar = Path(os.environ.get("XDG_CONFIG_HOME") or RUMAH / ".config")
+    unit = dasar / "systemd/user" / UNIT
+    return unit, unit.parent / "default.target.wants" / UNIT
+
+
+def akui(folder):
+    """Berkas layanan ini dibuat Heimdall sendiri, jadi langsung masuk pedoman."""
+    unit, tautan = letak_unit()
+    pedoman = muat_pedoman(folder)
+    jalur, _ = muat_pantauan(folder)
+    for p in (unit.parent, tautan.parent, unit, tautan):
+        if any(di_bawah(str(p), a) for a in jalur):
+            e = periksa_satu(str(p), {})
+            if e:
+                pedoman[str(p)] = e
+            else:
+                pedoman.pop(str(p), None)
+    simpan(folder / "pedoman.json", pedoman)
+
+
+def latar_ubah(args, perintah):
+    r = ctl(*perintah)
+    if not r.returncode:
+        akui(args.folder)
+    return r
+
+
 def latar(args, col):
     objek = args.objek[0] if args.objek else "status"
-    if objek not in ("pasang", "status", "copot") or len(args.objek) > 1:
+    if objek not in ("pasang", "status", "copot", "mulai") or len(args.objek) > 1:
         raise Galat("pakai: heimdall latar pasang | status | copot")
-
-    def ctl(*a):
-        return subprocess.run(["systemctl", "--user", *a], capture_output=True, text=True)
 
     if not shutil.which("systemctl") or ctl("show-environment").returncode:
         raise Galat("mode latar butuh systemd, dan di sini tidak aktif")
-    dasar = Path(os.environ.get("XDG_CONFIG_HOME") or RUMAH / ".config")
-    unit = dasar / "systemd/user" / UNIT
-    tautan = unit.parent / "default.target.wants" / UNIT
-
-    def akui():
-        """Berkas layanan ini dibuat Heimdall sendiri, jadi langsung masuk pedoman."""
-        pedoman = muat_pedoman(args.folder)
-        jalur, _ = muat_pantauan(args.folder)
-        for p in (unit.parent, tautan.parent, unit, tautan):
-            if any(di_bawah(str(p), a) for a in jalur):
-                e = periksa_satu(str(p), {})
-                if e:
-                    pedoman[str(p)] = e
-                else:
-                    pedoman.pop(str(p), None)
-        simpan(args.folder / "pedoman.json", pedoman)
+    unit, _ = letak_unit()
 
     if objek == "copot":
         if not unit.exists():
@@ -783,10 +1169,11 @@ def latar(args, col):
             raise Galat(f"gagal menghentikan layanan: {r.stderr.strip()}")
         unit.unlink()
         ctl("daemon-reload")
-        akui()
+        akui(args.folder)
         print("Heimdall berhenti dan dicopot dari latar. Pedoman dan jejaknya tetap disimpan.")
         return 0
     if objek == "pasang":
+        ingatkan_backup(args, col)
         ctl("stop", UNIT)
         unit.parent.mkdir(parents=True, exist_ok=True)
         unit.write_text(isi_unit(args))
@@ -794,8 +1181,14 @@ def latar(args, col):
             r = ctl(*a)
             if r.returncode:
                 raise Galat(r.stderr.strip())
-        akui()
+        akui(args.folder)
         r = ctl("restart", UNIT)
+        if r.returncode:
+            raise Galat(r.stderr.strip())
+        time.sleep(1.5)
+    if objek == "mulai":
+        r = latar_ubah(args, ["enable", UNIT])
+        r = r if r.returncode else ctl("start", UNIT)
         if r.returncode:
             raise Galat(r.stderr.strip())
         time.sleep(1.5)
@@ -805,9 +1198,9 @@ def latar(args, col):
     aktif = ctl("is-active", UNIT).stdout.strip() == "active"
     print(f"Heimdall di latar: {col.green + 'BERJAGA' if aktif else col.red + 'MATI'}{col.reset}")
     if not aktif:
-        print(f"Lihat sebabnya: journalctl --user -u {UNIT} -n 20")
+        print(f"Nyalakan: heimdall mulai\nKalau tidak mau menyala: journalctl --user -u {UNIT} -n 20")
         return 1
-    print("Riwayat: heimdall laporan     Hentikan: heimdall latar copot")
+    print("Riwayat: heimdall laporan     Hentikan: heimdall berhenti")
     r = subprocess.run(["loginctl", "show-user", getpass.getuser(), "-p", "Linger", "--value"],
                        capture_output=True, text=True) if shutil.which("loginctl") else None
     if r and r.stdout.strip() == "no":
@@ -859,8 +1252,13 @@ def cetak_menu(col):
     for cmd, arti in (
             ("heimdall jaga", "berjaga di terminal ini"),
             ("heimdall latar pasang", "berjaga terus di latar belakang"),
+            ("heimdall berhenti", "matikan penjagaan"),
+            ("heimdall mulai", "nyalakan lagi"),
             ("heimdall periksa --rinci", "apa saja yang berubah, sampai barisnya"),
             ("heimdall terima", "perubahan itu perbuatanku, jadikan pedoman"),
+            ("heimdall backup", "simpan salinan aman semua file yang dijaga"),
+            ("heimdall pulihkan", "kembalikan file yang dirusak atau dihapus"),
+            ("heimdall umpan pasang", "taruh file password palsu sebagai jebakan"),
             ("heimdall tambah ~/proyek", "jaga folder lain beserta isinya"),
             ("heimdall hapus ~/proyek", "berhenti menjaganya"),
             ("heimdall abaikan '*.log'", "lewati nama file atau folder tertentu"),
@@ -871,8 +1269,9 @@ def cetak_menu(col):
     print()
 
 
-AKSI = {"jaga": jaga, "latar": latar, "periksa": periksa, "terima": terima, "tambah": atur,
-        "hapus": atur, "abaikan": atur, "daftar": daftar, "laporan": laporan, "notif": notif}
+AKSI = {"jaga": jaga, "latar": latar, "berhenti": berhenti, "mulai": mulai, "periksa": periksa, "terima": terima, "tambah": atur,
+        "hapus": atur, "abaikan": atur, "daftar": daftar, "laporan": laporan, "notif": notif,
+        "backup": backup, "pulihkan": pulihkan, "umpan": umpan}
 
 
 def jeda_sah(s):
@@ -888,7 +1287,7 @@ def main(argv=None):
                     help=", ".join(AKSI) + ". Kosong = tampilkan menu")
     ap.add_argument("objek", nargs="*", help="jalur, pola, atau sub-perintah")
     ap.add_argument("--rinci", action="store_true", help="periksa: tampilkan baris yang ditambahkan")
-    ap.add_argument("--ya", action="store_true", help="terima: tanpa bertanya")
+    ap.add_argument("--ya", action="store_true", help="terima / pulihkan / berhenti: tanpa bertanya")
     ap.add_argument("--json", action="store_true", help="periksa / laporan dalam JSON")
     ap.add_argument("-n", "--jumlah", type=int, default=50, help="laporan: jumlah kejadian (50)")
     ap.add_argument("--jeda", type=jeda_sah, default=JEDA, help=f"detik antar pemeriksaan ({JEDA})")
@@ -907,10 +1306,11 @@ def main(argv=None):
         ap.error(f"{args.aksi} tidak memakai argumen tambahan")
     try:
         args.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if args.aksi not in ("laporan", "notif"):
+        if args.aksi not in ("laporan", "notif", "berhenti"):
+            muat_umpan(args.folder)
             siapkan(args.folder, col)
         return AKSI[args.aksi](args, col)
-    except (Galat, OSError) as e:
+    except (Galat, GagalPulih, OSError) as e:
         print(f"heimdall: {e}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

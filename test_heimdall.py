@@ -27,6 +27,10 @@ class Uji(unittest.TestCase):
             p = mock.patch.object(H, nama, nilai)
             p.start()
             self.addCleanup(p.stop)
+        self.jawab = mock.Mock(return_value=None)
+        p = mock.patch.object(H, "tanya", self.jawab)
+        p.start()
+        self.addCleanup(p.stop)
         self.cli("periksa")
 
     def cli(self, *a):
@@ -37,6 +41,7 @@ class Uji(unittest.TestCase):
 
     def penjaga(self):
         h = H.Heimdall(self.data, self.loki, diam=True)
+        self.addCleanup(h.pengintai.tutup)
         h.putaran(0)
         return h
 
@@ -245,6 +250,159 @@ class Uji(unittest.TestCase):
         f.chmod(0)
         h.putaran(0)
         self.assertEqual(self.jenis(), [("ubah", "a.txt")])
+
+    # --- backup dan pemulihan ---
+    def test_backup_lalu_pulihkan(self):
+        self.assertEqual(self.cli("backup")[0], 0)
+        a, b = self.rumah / "a.txt", self.rumah / "sub/b.txt"
+        a.chmod(0o640)
+        self.cli("terima", "--ya")
+        a.write_text("dirusak")
+        a.chmod(0o777)
+        b.unlink()
+        (self.rumah / "sub").rmdir()
+        (self.rumah / "asing").write_text("x")
+        kode, out = self.cli("pulihkan", "--ya")
+        self.assertEqual(kode, 0, out)
+        self.assertEqual((a.read_text(), a.stat().st_mode & 0o777), ("satu\ndua\n", 0o640))
+        self.assertEqual(b.read_text(), "b")
+        self.assertTrue((self.rumah / "asing").exists())
+        bukti = [p.read_text() for p in (self.data / "karantina").rglob("a.txt")]
+        self.assertEqual(bukti, ["dirusak"])
+        ubah = json.loads(self.cli("periksa", "--json")[1])
+        self.assertEqual([Path(e["jalur"]).name for e in ubah], ["asing"])
+
+    def test_pulihkan_butuh_persetujuan(self):
+        self.cli("backup")
+        a = self.rumah / "a.txt"
+        a.write_text("x")
+        self.assertEqual(self.cli("pulihkan")[0], 2)
+        self.jawab.return_value = False
+        self.assertEqual(self.cli("pulihkan")[0], 1)
+        self.assertEqual(a.read_text(), "x")
+
+    def test_menolak_backup_lalu_maaf(self):
+        self.jawab.return_value = False
+        out = self.cli("tambah", str(self.rumah / "a.txt"))[1]
+        self.assertIn("tidak\nakan bisa memulihkannya", out)
+        (self.rumah / "a.txt").unlink()
+        kode, out = self.cli("pulihkan")
+        self.assertEqual(kode, 1)
+        self.assertIn("Maaf", out)
+        self.assertIn("menolaknya", out)
+        self.assertFalse((self.rumah / "a.txt").exists())
+
+    def test_file_yang_sudah_dirusak_tidak_dibackup(self):
+        (self.rumah / "a.txt").write_text("jahat")
+        out = self.cli("backup")[1]
+        self.assertIn("terima dulu", out)
+        self.assertIn("Maaf", self.cli("pulihkan", "--ya")[1])
+
+    def test_backup_dirusak_tidak_dipakai(self):
+        self.cli("backup")
+        for p in (self.data / "backup/objek").iterdir():
+            p.write_text("racun")
+        a = self.rumah / "a.txt"
+        a.write_text("x")
+        kode, out = self.cli("pulihkan", "--ya")
+        self.assertEqual(kode, 1)
+        self.assertIn("diutak-atik", out)
+        self.assertEqual(a.read_text(), "x")
+        self.assertEqual([p.name for p in self.rumah.iterdir() if "heimdall" in p.name], [])
+
+    def test_diganti_tautan_tidak_menimpa_tujuannya(self):
+        self.cli("backup")
+        a, lain = self.rumah / "a.txt", self.akar / "lain"
+        lain.write_text("milik lain")
+        a.unlink()
+        a.symlink_to(lain)
+        self.assertEqual(self.cli("pulihkan", "--ya")[0], 0)
+        self.assertEqual((a.is_symlink(), a.read_text(), lain.read_text()),
+                         (False, "satu\ndua\n", "milik lain"))
+
+    def test_terima_memperbarui_backup(self):
+        self.cli("backup")
+        a = self.rumah / "a.txt"
+        a.write_text("versi 2")
+        self.cli("terima", "--ya")
+        a.unlink()
+        self.cli("pulihkan", "--ya")
+        self.assertEqual(a.read_text(), "versi 2")
+
+    @unittest.skipIf(os.geteuid() == 0, "root bisa menulis ke mana saja")
+    def test_butuh_root_memberi_perintah(self):
+        self.cli("backup")
+        (self.rumah / "sub/b.txt").write_text("x")
+        (self.rumah / "sub").chmod(0o500)
+        self.addCleanup((self.rumah / "sub").chmod, 0o700)
+        self.cli("terima", str(self.rumah / "sub"), "--ya")
+        (self.rumah / "sub").chmod(0o700)
+        (self.rumah / "sub/b.txt").write_text("y")
+        (self.rumah / "sub").chmod(0o500)
+        kode, out = self.cli("pulihkan", "--ya")
+        self.assertEqual(kode, 1)
+        self.assertIn("sudo install", out)
+
+    def test_berhenti_mematikan_penjaga_di_terminal_lain(self):
+        import subprocess
+        import sys
+        self.assertIn("tidak berjaga", self.cli("berhenti")[1])
+        p = subprocess.Popen([sys.executable, H.__file__, "jaga", "--folder", str(self.data),
+                              "--folder-loki", str(self.loki)], stdout=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL)
+        self.addCleanup(p.kill)
+        import time
+        habis = time.monotonic() + 10
+        while not H.penjaga_aktif(self.data) and time.monotonic() < habis:
+            time.sleep(0.05)
+        self.assertEqual(H.penjaga_aktif(self.data), p.pid)
+        self.jawab.return_value = False
+        self.assertEqual(self.cli("berhenti")[0], 1)
+        self.assertIsNone(p.poll())
+        time.sleep(0.3)
+        self.assertEqual(self.cli("berhenti", "--ya")[0], 0)
+        self.assertEqual(p.wait(5), 0)
+        self.assertEqual(self.jejak()[-1]["jenis"], "berhenti")
+        self.assertIn("DIHENTIKAN", self.kirim.call_args[0][1])
+
+    # --- file umpan ---
+    def test_umpan_dibuka(self):
+        f = self.rumah / "passwords.txt"
+        self.assertEqual(self.cli("umpan", "pasang", str(f))[0], 0)
+        self.assertEqual(self.cli("periksa")[0], 0)
+        self.assertEqual(self.cli("periksa", "--rinci")[0], 0)
+        h = self.penjaga()
+        h.putaran(0)
+        self.assertEqual(self.jejak(), [])      # Heimdall tidak memicu alarmnya sendiri
+        isi = f.read_text()
+        h.cek_umpan()
+        f.read_text()
+        h.cek_umpan()
+        self.assertEqual([(e["jenis"], e["tingkat"]) for e in self.jejak()], [("umpan", 3)])
+        sandi = json.loads((self.loki / "umpan_file.json").read_text())
+        self.assertEqual(list(sandi.values()), [str(f)])
+        self.assertIn(list(sandi)[0], isi)
+
+    def test_umpan_dibuka_selagi_mati(self):
+        f = self.rumah / "passwords.txt"
+        self.cli("umpan", "pasang", str(f))
+        f.read_text()
+        self.penjaga()
+        self.assertEqual([e["pesan"] for e in self.jejak()],
+                         ["file umpan DIBUKA selagi tidak diawasi"])
+
+    def test_umpan_hilang_dan_tidak_menimpa(self):
+        f = self.rumah / "passwords.txt"
+        self.assertEqual(self.cli("umpan", "pasang", str(self.rumah / "a.txt"))[0], 1)
+        self.assertEqual((self.rumah / "a.txt").read_text(), "satu\ndua\n")
+        self.cli("umpan", "pasang", str(f))
+        h = self.penjaga()
+        f.unlink()
+        h.cek_umpan()
+        h.cek_umpan()
+        self.assertEqual([e["pesan"] for e in self.jejak()], ["file umpan HILANG atau dipindah"])
+        self.assertEqual(self.cli("umpan", "hapus", str(f))[0], 0)
+        self.assertEqual(self.cli("periksa")[0], 0)
 
 
 if __name__ == "__main__":

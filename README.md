@@ -1,8 +1,9 @@
 # Heimdall
 
 Penjaga file. Heimdall mengawasi banyak file dan folder sekaligus, lalu memberi
-tahu begitu ada yang baru, berubah, atau hilang. Ia hanya membaca: file yang
-dijaga tidak pernah diubah atau dipulihkan.
+tahu begitu ada yang baru, berubah, atau hilang. Kalau kamu punya backup, ia juga
+bisa mengembalikan file yang dirusak. File yang dijaga hanya diubah saat kamu
+menyuruhnya memulihkan.
 
 Butuh Python 3.11+ di Linux atau WSL, tanpa dependency.
 
@@ -12,9 +13,16 @@ Butuh Python 3.11+ di Linux atau WSL, tanpa dependency.
 ./heimdall                      # menu
 ./heimdall jaga                 # berjaga di terminal ini
 ./heimdall latar pasang         # berjaga terus di latar belakang
+./heimdall berhenti             # matikan, di latar maupun di terminal lain
+./heimdall mulai                # nyalakan lagi
 ./heimdall periksa --rinci      # apa saja yang berubah, sampai barisnya
 ./heimdall terima               # itu perbuatanku, jadikan pedoman baru
 ./heimdall terima ~/.bashrc     # terima satu file atau folder saja
+./heimdall backup               # simpan salinan aman semua file yang dijaga
+./heimdall backup daftar        # file apa saja yang punya backup
+./heimdall pulihkan             # kembalikan semua yang berubah atau hilang
+./heimdall pulihkan ~/.bashrc   # kembalikan satu file atau folder saja
+./heimdall umpan pasang         # taruh file password palsu sebagai jebakan
 ./heimdall tambah ~/proyek      # jaga folder lain beserta isinya
 ./heimdall hapus ~/proyek       # berhenti menjaganya
 ./heimdall abaikan '*.log'      # lewati nama file atau folder tertentu
@@ -23,6 +31,37 @@ Butuh Python 3.11+ di Linux atau WSL, tanpa dependency.
 ```
 
 Pemakaian pertama merekam keadaan saat itu sebagai **pedoman** yang dianggap aman.
+
+## Backup dan pemulihan
+
+Heimdall menyarankan backup saat kamu memasangnya di latar, berjaga di terminal,
+atau menambah folder. Boleh ditolak, tapi file tanpa backup tidak bisa dipulihkan.
+
+- Yang dibackup hanya versi yang cocok dengan pedoman, jadi file yang sudah diutak-atik
+  penyusup tidak tersimpan sebagai versi aman.
+- Setelah `terima`, file yang sudah punya backup diperbarui otomatis. Lima versi disimpan.
+- Sebelum menimpa, versi sekarang disalin ke `~/.heimdall/karantina` sebagai bukti.
+- File baru yang mencurigakan tidak dihapus. Periksa dan hapus sendiri.
+- Untuk file milik root, Heimdall memberi perintah `sudo` yang bisa kamu jalankan.
+- Backup ada di `~/.heimdall/backup`, tidak dienkripsi, dan bisa memuat rahasia seperti
+  kunci SSH. File di atas 100 MB atau yang hanya bisa dibaca root dilewati.
+
+Backup ini ada di komputer yang sama. Penyusup yang masuk sebagai user-mu bisa
+menghapusnya, jadi simpan juga salinan penting di tempat lain.
+
+## File umpan
+
+`heimdall umpan pasang` menaruh `~/passwords.txt`, `~/backup/server-lama.txt`, dan
+`~/.env.production`, atau di jalur yang kamu pilih. File asli tidak pernah ditimpa.
+Isinya password palsu yang berbeda di tiap file:
+
+1. File dibuka: Heimdall langsung mengabarimu, tingkat gawat.
+2. Passwordnya dipakai di Loki: Loki menerimanya, merekam penyusup, dan menyebut file
+   mana yang dicuri.
+
+Heimdall tidak tahu siapa yang membuka. Program backup, antivirus, atau `grep -r`
+milikmu juga memicunya. Pembacaan dari Windows (`\\wsl$`) belum diuji.
+Cabut dengan `heimdall umpan hapus`.
 
 ## Yang dijaga sejak awal
 
@@ -56,7 +95,8 @@ Tanpa Loki, Heimdall tetap jalan, hanya tanpa Telegram.
   lalu dihapus di antara dua pemeriksaan tidak terlihat.
 - Penyusup yang sudah masuk sebagai user-mu bisa mematikan Heimdall atau menerima
   perubahannya sendiri. `terima`, `hapus`, dan pedoman yang rusak dikabarkan selama
-  Heimdall berjaga, tapi matinya Heimdall tidak.
+  Heimdall berjaga. `heimdall berhenti` juga dikabarkan ke Telegram, tapi kalau
+  prosesnya dimatikan paksa, tidak ada kabar.
 - File yang hanya bisa dibaca root, seperti `/etc/shadow`, dipantau lewat ukuran dan
   waktu ubahnya saja.
 - `.git`, `__pycache__`, `.venv`, `node_modules`, `known_hosts`, dan file sementara
